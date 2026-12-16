@@ -27,6 +27,12 @@ on:
       - .dockerignore
       - .github/workflows/fresh-install.yml
       - .github/workflows/release.yml
+      # as under pull_request: an audio-chain change that reaches main also runs the fresh-asr sample take (#211)
+      - src/rushes/audio/**
+      - src/rushes/audiolab.py
+      - src/rushes/stages/audio.py
+      - src/rushes/stages/qa.py
+      - examples/sample-take/**
   pull_request:
     paths:
       - pyproject.toml
@@ -40,6 +46,13 @@ on:
       - .dockerignore
       - .github/workflows/fresh-install.yml
       - .github/workflows/release.yml
+      # the wheel (3.13) cell renders the sample take from a fresh asr transcript: run it on changes to the audio chain and
+      # its QA too, not only on packaging (#211 went red on main for a day because no PR ran this path)
+      - src/rushes/audio/**
+      - src/rushes/audiolab.py
+      - src/rushes/stages/audio.py
+      - src/rushes/stages/qa.py
+      - examples/sample-take/**
   schedule: [{cron: "41 5 * * *"}]
   workflow_dispatch:
 permissions: {}

@@ -51,8 +51,13 @@ class Request:
     seed: int | None = None
     refs: tuple[Path, ...] = ()
     settings: dict[str, Any] = field(default_factory=dict)
-    duration_s: float | None = None  # sound capabilities: the exact length the caller needs
-    sample_rate: int | None = None
+    # The wanted length in seconds: exact for sound capabilities; for video-clip, music and voice None means the
+    # provider's default. Images ignore it.
+    duration_s: float | None = None
+    sample_rate: int | None = None  # sound capabilities
+    # video-clip, music and voice: per-capability options such as a voice description ("voice") or a music style
+    # caption ("style").
+    options: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

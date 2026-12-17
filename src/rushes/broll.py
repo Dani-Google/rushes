@@ -162,6 +162,16 @@ def insert_cfg(raw: dict | None, measured: float | None = None) -> dict:
     return c
 
 
+def generated_insert(raw: dict | None) -> dict:
+    """An insert whose clip was generated (``generate`` prompt, rushes#259) as placement uses it: footage unless the
+    profile says otherwise, and always ``screen+cam``, so the speaker's own camera stays on screen in its card while a
+    generated clip shows. Generated media illustrates; it never stands in for real footage of the speaker."""
+    c = {k: v for k, v in (raw or {}).items() if k not in ("generate", "generate_s")}
+    c.setdefault("kind", "footage")
+    c["layout"] = "screen+cam"
+    return c
+
+
 def detail(frames) -> float:  # noqa: ANN001 - (n, h, w) gray uint8 / float array
     """How much there is to read in a picture, 0..1: the median over the frames of the share of ``BLOCK``-pixel blocks
     that hold stroke edges (a luma step of ``STROKE`` or more) on 3-45 % of their pixels, as text, axes, legends and

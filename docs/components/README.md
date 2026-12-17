@@ -15,6 +15,7 @@ Generated from `components/registry.yaml` by `rushes deps docs`. Do not edit by 
 | [audio](audio.md) | DeepFilterNet3, ffmpeg voice chain, LSP Plugins, pedalboard, ffmpeg-normalize, pyloudnorm, silero-vad, python-audio-separator |
 | [sfx](sfx.md) | earshot, Kenney audio packs |
 | [music](music.md) | YouTube Audio Library, ACE-Step 1.5 |
+| [broll](broll.md) | WanGP, PySceneDetect, open_clip + SigLIP 2 |
 | [motion](motion.md) | Cinetic Studio, LUMEN, HyperFrames, Node.js, Remotion, Revideo, Manim Community, MLT / melt, dotlottie-web / lottie-web |
 | [captions](captions.md) | pysubs2 + libass, pycaps |
 | [render](render.md) | Hardware encoder auto-select, SVT-AV1 |
@@ -30,7 +31,6 @@ Generated from `components/registry.yaml` by `rushes deps docs`. Do not edit by 
 | [assets](assets.md) | DVC |
 | [diarize](diarize.md) | pyannote.audio |
 | [multicam](multicam.md) | Speaker-driven camera switcher |
-| [broll](broll.md) | PySceneDetect, open_clip + SigLIP 2 |
 | [stabilize](stabilize.md) | vid.stab |
 | [music-sync](music-sync.md) | beat_this |
 | [gameplay](gameplay.md) | Highlight scorer |

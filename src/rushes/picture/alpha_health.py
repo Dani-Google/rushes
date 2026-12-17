@@ -26,6 +26,7 @@ EDGE_STEP = 0.25  # added_edge_steps: a jump between neighbouring soft-edge samp
 EDGE_STEP_GAIN = 0.10  # ... counted only where it is this much steeper than the same neighbours in the matte given
 EDGE_STEP_MARGIN = 0.02  # ... soft edge: alpha inside (margin, 1 - margin), so a crisp anti-aliased line is not one
 ADDED_STEP_FRACTION_LIMIT = 0.001  # cutout_edge_steps gate: added steps per soft-edge sample in a drawn cut-out frame
+MIN_ADDED_STEPS = 8  # ... and at least this many in that frame: one isolated step on a small edge is no visible patch
 
 
 def _largest(mask: np.ndarray) -> int:
@@ -337,6 +338,14 @@ def fragment_residue(samples: list[np.ndarray]) -> dict[str, float | int]:
         "detached_pixels": detached,
         "subject_pixels": subject_pixels,
     }
+
+
+def edge_steps_fail(measure: dict) -> bool:
+    """One drawn frame's `added_edge_steps` measure fails the ``cutout_edge_steps`` gate: over
+    `ADDED_STEP_FRACTION_LIMIT` of its soft edge and at least `MIN_ADDED_STEPS` samples. A cliff on a contour adds one
+    step per contour sample (159 on the NASA fingertip crop); a single isolated step on a small edge (1 of 269 soft
+    samples is 0.37 %) is no block-edged patch. Judged per frame, never on a frame picked by one of the two."""
+    return float(measure["added_fraction"]) > ADDED_STEP_FRACTION_LIMIT and int(measure["added_steps"]) >= MIN_ADDED_STEPS
 
 
 def added_edge_steps(before: np.ndarray, after: np.ndarray) -> dict[str, float | int]:

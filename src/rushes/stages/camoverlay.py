@@ -244,20 +244,29 @@ def camoverlay_gates(doc: dict) -> tuple[dict[str, bool], dict]:
         info["cutout_bottom_edge"] = {"checked": len(cutouts), "floating": floating[:50]}
         measured = [o for o in cutouts if o.get("edge_steps")]
         if measured:
-            from ..picture.alpha_health import ADDED_STEP_FRACTION_LIMIT  # noqa: PLC0415
+            from ..picture.alpha_health import ADDED_STEP_FRACTION_LIMIT, MIN_ADDED_STEPS, edge_steps_fail  # noqa: PLC0415
 
-            stepped = [
-                {"id": str(o["id"]), **o["edge_steps"]["worst"]}
-                for o in measured
-                if float(o["edge_steps"]["worst"]["added_fraction"]) > ADDED_STEP_FRACTION_LIMIT
-            ]
+            def failing(es: dict) -> dict | None:
+                """The overlay's worst failing frame: every frame was judged on both conditions while drawn
+                (`edge_steps_fail`); a record without that judgement can only be judged on its one stored frame."""
+                if "failing" in es:
+                    return es.get("worst_failing") if int(es["failing"]) else None
+                return es["worst"] if edge_steps_fail(es["worst"]) else None
+
+            stepped = []
+            for o in measured:
+                bad = failing(o["edge_steps"])
+                if bad:
+                    stepped.append({"id": str(o["id"]), "failing_frames": int(o["edge_steps"].get("failing", 1)), **bad})
+            stepped.sort(key=lambda s: -float(s["added_fraction"]))
             worst = max(measured, key=lambda o: float(o["edge_steps"]["worst"]["added_fraction"]))
             gates["cutout_edge_steps"] = not stepped
             info["cutout_edge_steps"] = {
                 "checked": len(measured),
                 "frames": sum(int(o["edge_steps"]["frames"]) for o in measured),
                 "limit": ADDED_STEP_FRACTION_LIMIT,
-                "worst": {"id": str(worst["id"]), **worst["edge_steps"]["worst"]},
+                "min_steps": MIN_ADDED_STEPS,
+                "worst": stepped[0] if stepped else {"id": str(worst["id"]), **worst["edge_steps"]["worst"]},
                 "failures": stepped[:50],
             }
     if doc.get("consistent", True):
@@ -459,7 +468,7 @@ def planned_matte_ranges(ctx: Ctx, role: str, placed: list, fps: float) -> list[
 
 @stage(
     "camoverlay",
-    version=4,
+    version=5,
     reads=["camoverlay", "skin.enabled", "render.width", "render.height", "picture.fit", *BAND_KEYS],
     inputs=_inputs,
     outputs=["work/camoverlay.json"],

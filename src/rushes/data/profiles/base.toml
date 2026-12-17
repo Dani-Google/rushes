@@ -422,6 +422,12 @@ max_mouth_open = 0.08
 min_face_sharpness = 0.85
 max_edge_halo = 3.0
 defringe_px = 40.0
+style = "face"
+
+[thumbnails.band]
+position = "auto"
+series_text = ""
+accent = "auto"
 
 [thumbnails.creative]
 provider = "auto"

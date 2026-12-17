@@ -429,6 +429,26 @@ GATE_HELP: dict[str, GateHelp] = {
         'Use a full-frame end card template (graphics.end_card.template = "end-card/clean") and keep its title and '
         "subtitle within the template's lengths; re-run from graphics.",
     ),
+    "end_card_clear_of_speech": GateHelp(
+        "The end card starts before the last spoken word has finished (or within a breath of it), so speech plays under "
+        "the card; qa.json info.end_card_clear_of_speech lists the card start, the last word and the words under it.",
+        "Re-run from the cut stage: it keeps the card's hold (the template's hold.min) of master after the last word; "
+        "or allow a closing line read over the card with qa.end_card_over_speech = true, or drop graphics.end_card.",
+    ),
+    "end_card_music": GateHelp(
+        "The music bed does not carry under the end card: the card plays over silence or room tone, or the music stops "
+        "abruptly at the end instead of fading out; qa.json info.end_card_music has the card's level, the speech's "
+        "level and the level of the last 50 ms.",
+        "Re-run from the audio stage: with a music bed (sound.music, or audio.music) it runs on under the held tail "
+        "(the cut's tail_pad_s) and fades out at the end. Raise the bed with a lower sound.music_gap_db, or drop the "
+        "music (sound.music = none) if the video should end without it.",
+    ),
+    "sfx_clear_of_speech": GateHelp(
+        "A placed sound effect overlaps a spoken word, so it can mask the voice; qa.json info.sfx_clear_of_speech lists "
+        "the sounds, their spans and the word each one lands on.",
+        'Re-run from the sfx stage (it places sounds in gaps), or set sound.sfx = "off", or narrow sound.sfx_on to the '
+        "picture-event groups that stay clear of speech.",
+    ),
     "one_line": GateHelp(
         "The headline band's text does not fit on one line; the band style shows its headline on a single line.",
         "Shorten the headline (up to six words), or set thumbnails.band.series_text to a shorter fixed headline; "

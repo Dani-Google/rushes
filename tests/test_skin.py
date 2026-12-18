@@ -829,6 +829,51 @@ def test_a_shared_memory_gpu_counts_its_buffers_against_host_ram(monkeypatch):
     assert mod.piece_memory_gb(k4, device=mps, processes=True) == mod.PIECE_GB_4K["process"] + mod.SHARED_GPU_GB_4K
 
 
+def test_a_shared_memory_gpu_gets_a_hard_cap(monkeypatch):
+    """On a GPU that shares host RAM the PyTorch allocator is capped (its pages are charged to no cgroup); a dedicated
+    GPU or no GPU is left alone."""
+    import sys
+    import types
+
+    import rushes.hardware as hw
+    from rushes.stages.skin import SHARED_GPU_CAP, SHARED_GPU_GB_4K, shared_gpu_cap_gb
+
+    assert shared_gpu_cap_gb((3840, 2160)) == SHARED_GPU_CAP * SHARED_GPU_GB_4K
+    assert shared_gpu_cap_gb((640, 360)) == 1.0  # never below 1 GB
+    calls = []
+    cuda = types.SimpleNamespace(
+        get_device_properties=lambda d: types.SimpleNamespace(total_memory=32 * 1024**3, is_integrated=True),
+        set_per_process_memory_fraction=lambda frac, d: calls.append((frac, d)) if isinstance(d, int) else 1 / 0,
+        current_device=lambda: 0,
+    )
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda, version=types.SimpleNamespace(hip="7.2")))
+    dev = types.SimpleNamespace(type="cuda", index=None)  # torch.device("cuda"): the setter needs an index
+    assert hw.cap_shared_gpu_memory(dev, 8.0) == 0.25 and calls == [(0.25, 0)]
+    assert hw.cap_shared_gpu_memory(None, 8.0) is None
+    big = types.SimpleNamespace(  # a large unified-memory machine: the cap is the requested size, not a floor above it
+        get_device_properties=lambda d: types.SimpleNamespace(total_memory=512 * 1024**3, is_integrated=True),
+        set_per_process_memory_fraction=lambda frac, d: calls.append((frac, d)),
+        current_device=lambda: 0,
+    )
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=big, version=types.SimpleNamespace(hip=None)))
+    assert hw.cap_shared_gpu_memory(dev, 1.0) == 1 / 512
+    mps_calls = []
+    mps = types.SimpleNamespace(recommended_max_memory=lambda: 64 * 1024**3, set_per_process_memory_fraction=mps_calls.append)
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(mps=mps))
+    assert hw.cap_shared_gpu_memory(types.SimpleNamespace(type="mps"), 16.0) == 0.25 and mps_calls == [0.25]
+    discrete = types.SimpleNamespace(  # a 24 GB discrete AMD GPU on a 32 GB host: the driver says not integrated
+        get_device_properties=lambda d: types.SimpleNamespace(total_memory=24 * 1024**3, is_integrated=0),
+        set_per_process_memory_fraction=lambda frac, d: calls.append((frac, d)),
+        current_device=lambda: 0,
+    )
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=discrete, version=types.SimpleNamespace(hip="7.2")))
+    monkeypatch.setattr(hw, "total_ram_gb", lambda *a: 32.0)
+    n = len(calls)
+    assert hw.shared_memory_gpu(dev) is False and hw.cap_shared_gpu_memory(dev, 8.0) is None and len(calls) == n
+    monkeypatch.setattr(hw, "shared_memory_gpu", lambda device: False)  # a dedicated GPU: untouched
+    assert hw.cap_shared_gpu_memory(dev, 8.0) is None and len(calls) == 2
+
+
 @ffmpeg_only
 def test_low_memory_retouches_one_piece_at_a_time(ctx_factory, tmp_path, fake_models, monkeypatch):
     """With little memory left the stage runs the pieces one at a time even when the cores allow more."""

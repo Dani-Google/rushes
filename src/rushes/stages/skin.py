@@ -232,6 +232,32 @@ PIECE_THREADS = 5  # threads per piece when several pieces are retouched at once
 PIECES_AT_ONCE = 4
 
 
+def skin_device(setting: str = "auto", accel: str = "auto"):  # noqa: ANN201 - (torch.device | None, name)
+    """(torch device or None, its name for the record) for ``skin.device``: ``auto`` runs the per-frame filters on a
+    GPU when PyTorch is installed (the ``gpu`` extra) and sees one (CUDA, ROCm, Apple MPS), and on the NumPy CPU path
+    otherwise or when ``hardware.accel = "cpu"``; ``torch`` uses PyTorch on its best device (its CPU included);
+    ``cpu`` always the NumPy path (the reference). An asked-for ``torch`` without PyTorch fails with the fix."""
+    if setting == "cpu" or (setting == "auto" and accel == "cpu"):
+        return None, "cpu"
+    if importlib.util.find_spec("torch") is None:
+        if setting == "torch":
+            raise StageFailed("skin.device = torch needs PyTorch", fix="pip install 'rushes[gpu]', or set skin.device = auto")
+        return None, "cpu"
+    from ..picture.skin_torch import pick_device  # noqa: PLC0415
+
+    device = pick_device(setting)
+    if device is None:
+        return None, "cpu"
+    log(f"skin: per-frame filters on torch:{device.type}")
+    return device, f"torch:{device.type}"
+
+
+def _torch_file() -> str:
+    from ..picture import skin_torch  # noqa: PLC0415
+
+    return str(skin_torch.__file__)
+
+
 def piece_concurrency(budget: int, pieces: int) -> int:
     """How many pieces skin retouches at once: one per ``PIECE_THREADS`` of the stage's CPU share, at most
     ``PIECES_AT_ONCE`` (each holds a few full-resolution frames in flight) and never more than there are pieces."""
@@ -830,6 +856,202 @@ def _retouch_piece(
     return {"face_frames": faces, "matte": matte is not None, **meter.result(), "outside_changed": outside}
 
 
+def _retouch_piece_torch(
+    rush: Path,
+    s0: int,
+    frames: int,
+    fps: float,
+    dst: Path,
+    models,
+    params: dict,
+    fmt: dict,
+    device,
+    workers: int | None = None,
+    matte: Path | None = None,
+    tail_clone: int = TAIL_CLONE,
+) -> dict:  # noqa: ANN001
+    """`_retouch_piece` with every per-frame filter on a torch device (`rushes.picture.skin_torch`, issue 61): the same
+    landmarks, tracking, mask, carry, splice and measurements, so the record and the written piece match the NumPy
+    path to float32 rounding. A reader thread decodes and finds the landmarks (CPU) while this one runs the device."""
+    import queue  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+
+    from ..picture import skin_torch as gt  # noqa: PLC0415
+
+    new_landmarker, segmenter = models
+    from ..compute import split  # noqa: PLC0415
+
+    budget = frame_workers(workers, reserve=0)
+    rgb_threads, yuv_threads, encode_threads = split((1, 1, 1), total=budget)
+    size, colour, pix, ypix, kind = fmt["size"], fmt["colour"], fmt["pix"], fmt["ypix"], fmt["kind"]
+    full = 65535.0 if pix == "rgb48le" else 255.0
+    _, depth, sx, sy = yuv_layout(ypix)
+    kr, kb = _KR_KB.get(colour.matrix, _KR_KB["bt709"])
+    one = 2**depth - 1
+    sY, sC = (219 * 2 ** (depth - 8), 224 * 2 ** (depth - 8)) if colour.src_range != "pc" else (one, one)
+    eng = gt.SkinTorch(device, size, full)
+    # skin.work_height: landmarks, mask and retouch on a smaller copy; the change is applied at full resolution
+    small = work_shape(size, int(params.get("work_height") or 0))
+    up = np.array([size[0] / small[1], size[1] / small[0]], np.float32) if small else None
+    work_eng = gt.SkinTorch(device, (small[1], small[0]), full) if small else eng
+    tmp = dst.with_name(f".{dst.stem}.part{dst.suffix}")
+    meter = gt.Meter(full)
+    keeps: list[Keep | None] = []
+    n = faces = 0
+    landmarker = new_landmarker()
+    items: queue.Queue = queue.Queue(maxsize=4)
+    stop = threading.Event()
+    _END = object()
+
+    def read() -> None:  # decode, landmarks, tracking and the segmenter map: CPU, in frame order
+        seg = track_prev = None
+        try:
+            pictures = zip(
+                _decode(rush, s0, s0 + frames, fps, colour, pix, size, rgb_threads, tail_clone=tail_clone),
+                _decode_yuv(rush, s0, s0 + frames, fps, colour, ypix, size, yuv_threads, tail_clone=tail_clone),
+            )
+            mattes = read_alpha(matte, threads_=rgb_threads) if matte is not None else (None for _ in range(frames))
+            for i, ((frame, yuv), subject) in enumerate(zip(pictures, mattes)):
+                if stop.is_set():
+                    break
+                work = frame if small is None else _downscale(frame, small)
+                pts = landmarker.detect(work if pix == "rgb24" else (work >> 8).astype(np.uint8), round(i * 1000 / fps))
+                reset, fw = pts is None, 0.0
+                if pts is None:
+                    track_prev = None
+                else:
+                    fw = face_width(pts)
+                    if track_prev is not None:
+                        jump = float(np.median(np.linalg.norm(pts - track_prev, axis=1))) / max(fw, 1.0)
+                        if jump < JUMP:
+                            pts = _smooth_landmarks(pts, track_prev)
+                            reset = False
+                        else:
+                            reset = True
+                    if segmenter is not None and (seg is None or i % SEG_EVERY == 0):
+                        seg = _segment(segmenter, work, pts, seg)
+                    track_prev = pts
+                items.put((i, frame, work, yuv, subject, pts, fw, reset, seg))
+            items.put(_END)
+        except BaseException as e:  # noqa: BLE001 - handed to the device thread, which raises it
+            items.put(e)
+
+    reader = threading.Thread(target=read, name="rushes-skin-read", daemon=True)
+    # one CUDA stream per piece: the pieces retouched at once queue their kernels side by side, and a host read of one
+    # piece's result waits for that piece's work only
+    stream = torch_stream(device)
+    with tempfile.TemporaryFile() as err, stream_scope(stream):
+        proc = _encoder(tmp, size, fps, colour, ypix, kind, err, encode_threads)
+        assert proc.stdin is not None
+        mask_prev = state = carry_prev = None
+        reader.start()
+        try:
+            while True:
+                item = items.get()
+                if item is _END:
+                    break
+                if isinstance(item, BaseException):
+                    raise item
+                i, frame, work, yuv, subject, pts, fw, reset, seg = item
+                planes, keep, shown = yuv, None, frame
+                if pts is None:
+                    mask_prev = state = carry_prev = None
+                    meter.add(None, None, None, None, (0, 0, 0, 0))
+                else:
+                    if reset:
+                        mask_prev = None  # the face moved fast: no lagging mask or carried change
+                    ft = eng.upload(frame)
+                    wt = ft if small is None else work_eng.upload(work)
+                    mask = work_eng.mask(
+                        wt, pts, seg, mask_prev, protect_beard=params["protect_beard"], feather=params["feather"]
+                    )
+                    if subject is not None:
+                        sub = eng.upload(np.asarray(subject, np.float32))[None]
+                        mask = mask * (sub if small is None else gt.mask_resize(sub, small))
+                    mask_prev = mask
+                    prepared = work_eng.prepare(wt, mask, fw, params["strength"], params["redness"])
+                    if reset:
+                        state = None
+                    resolved, state = work_eng.resolve(prepared, prev=work_eng.moved(state, pts, carry_prev), carry=CARRY)
+                    carry_prev = pts
+                    if small is not None:  # back to the source's size: landmarks for the meter, the mask, the change
+                        pts, mask = pts * up, gt.mask_resize(mask, (size[1], size[0]))
+                        resolved = eng.upscale(resolved, small, ft, mask)
+                    out, layer = eng.render(resolved, params["strength"])
+                    meter.add(ft, out, mask, layer, resolved.box, pts)
+                    if layer is not None:
+                        yt = [eng.upload(pl) for pl in yuv]
+                        pt, keep = eng.splice(yt, layer, resolved.box, mask, kr, kb, sY, sC, one, sx, sy)
+                        planes = [t.cpu().numpy().astype(pl.dtype, copy=False) for t, pl in zip(pt, yuv, strict=True)]
+                        shown = (frame, out, resolved.box)
+                    faces += 1
+                tick(i + 1, image=lambda s=shown: _as_rgb8(_composed(s), full))  # live frame, built only when shown
+                keeps.append(keep)
+                try:
+                    for pl in planes:
+                        proc.stdin.write(np.ascontiguousarray(pl).tobytes())
+                except BrokenPipeError:
+                    break
+                n += 1
+        except BaseException:
+            stop.set()
+            proc.kill()
+            proc.wait()
+            tmp.unlink(missing_ok=True)
+            raise
+        finally:
+            stop.set()
+            while reader.is_alive():  # unblock a reader waiting on a full queue
+                try:
+                    items.get(timeout=0.1)
+                except queue.Empty:
+                    pass
+            landmarker.close()
+        proc.stdin.close()
+        if proc.wait() != 0:
+            err.seek(0)
+            tmp.unlink(missing_ok=True)
+            raise StageFailed(f"skin: encoding {dst.name} failed: {err.read().decode(errors='replace').strip()[-400:]}")
+    if n != frames:
+        tmp.unlink(missing_ok=True)
+        raise StageFailed(f"skin: piece {dst.stem} decoded {n} frames; the piece has {frames}", kind="gate_failed")
+    lossless = mezzanine_encoder(kind, ypix).lossless
+    outside = _outside_changed(tmp, rush, s0, frames, fps, fmt, keeps, budget, tail_clone) if lossless else None
+    os.replace(tmp, dst)
+    return {"face_frames": faces, "matte": matte is not None, **meter.result(), "outside_changed": outside}
+
+
+def _composed(shown) -> np.ndarray:  # noqa: ANN001 - a frame, or (frame, retouched box tensor, box)
+    """The live preview frame of the torch path: the source frame with the retouched box copied in (on demand)."""
+    if isinstance(shown, np.ndarray):
+        return shown
+    frame, out, (x0, y0, x1, y1) = shown
+    composed = frame.copy()
+    composed[y0:y1, x0:x1] = out.permute(1, 2, 0).cpu().numpy().astype(frame.dtype)
+    return composed
+
+
+def torch_stream(device):  # noqa: ANN001, ANN201
+    """A new CUDA stream on ``device``, or None (other devices use their default queue)."""
+    import torch  # noqa: PLC0415
+
+    return torch.cuda.Stream(device) if device.type == "cuda" else None
+
+
+def stream_scope(stream):  # noqa: ANN001, ANN201
+    """Issue the work inside to ``stream`` (None: the current queue). It first waits for the work already queued on
+    the current stream (the piece's engines, made before: their tensors must be complete before the piece reads
+    them, and PyTorch's streams do not order each other)."""
+    import contextlib  # noqa: PLC0415
+
+    import torch  # noqa: PLC0415
+
+    if stream is None:
+        return contextlib.nullcontext()
+    stream.wait_stream(torch.cuda.current_stream(stream.device))
+    return torch.cuda.stream(stream)
+
+
 def _segment(segmenter, frame: np.ndarray, pts: np.ndarray, prev: np.ndarray | None) -> np.ndarray:  # noqa: ANN001
     """The segmenter on the face box, placed in a frame-wide map at 1/SEG_SCALE size, blended 50/50 with ``prev``."""
     from PIL import Image  # noqa: PLC0415
@@ -919,6 +1141,7 @@ _link = link_into_place
         *MEZZANINE_KEYS,
         "render.mezzanine",
         "cache.range_max_gb",
+        "hardware.accel",
     ],
     inputs=_inputs,
     outputs=["work/skin.json"],
@@ -977,13 +1200,14 @@ def skin(ctx: Ctx) -> None:
     work_height = max(0, int(ctx.p("skin.work_height", 0) or 0))
     if work_shape(fmt["size"], work_height) is not None:  # only when it changes the pixels (cache keys stay otherwise)
         params["work_height"] = work_height
+    device, device_name = skin_device(str(ctx.p("skin.device", "auto") or "auto"), str(ctx.p("hardware.accel", "auto")))
     writer = writes_mezzanine(ctx, "skin")
     shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     cap = ctx.p("cache.range_max_gb")
     cache = RangeCache(default_root(), DEFAULT_MAX_GB if cap is None else float(cap))
     # Range hits reuse the meter results too. Version them from both the meter and its image helpers.
-    measurement_version = fhash([__file__, picture_skin.__file__])
+    measurement_version = fhash([__file__, picture_skin.__file__, *([_torch_file()] if device is not None else [])])
     recs: dict[str, dict] = {}
     mezz: dict[str, dict] = {}
     models = None
@@ -1028,6 +1252,7 @@ def skin(ctx: Ctx) -> None:
             material = {
                 "algo": ALGO,
                 "measurement": measurement_version,
+                "device": device_name,
                 **params,
                 **info,
                 "fps": str(fps_rational(out_fps)),
@@ -1057,6 +1282,11 @@ def skin(ctx: Ctx) -> None:
             piece=job["k"], pieces=len(placed), before=starts[job["k"]], frames=p.frames, total=total, t_out0=p.out0,
             fps=out_fps,
         ):  # fmt: skip
+            if device is not None:
+                return _retouch_piece_torch(
+                    rush_path, job["s0"], p.frames, out_fps, job["dst"], models, params, fmt, device,
+                    max(1, budget // conc), job["matte"], tail_clone,
+                )  # fmt: skip
             return _retouch_piece(
                 rush_path,
                 job["s0"],
@@ -1126,7 +1356,15 @@ def skin(ctx: Ctx) -> None:
     for f in out_dir.rglob("*.mkv"):
         if f.stem not in recs or recs[f.stem].get("skipped"):
             f.unlink(missing_ok=True)
-    doc = {"rush": rush_path.name, "role": role, "reason": None, "params": params, "models": info or None, "pieces": recs}
+    doc = {
+        "rush": rush_path.name,
+        "role": role,
+        "reason": None,
+        "params": params,
+        "device": device_name,
+        "models": info or None,
+        "pieces": recs,
+    }
     write_artifact(ctx.w("skin.json"), "skin", doc)
     if role == "cam":
         from .layout import refresh_face_clips  # noqa: PLC0415

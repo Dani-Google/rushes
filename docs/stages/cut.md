@@ -8,7 +8,7 @@ Builds the edit decision list (EDL): the list of source time ranges that make up
 
 With an intro clip and `intro.place = "after_hook"`, cut also chooses the hook boundary. A `work/salience.json` hook sentence wins when it is kept and ends by 20 seconds; otherwise the hook is the first one or two complete sentences whose end is at least 4 seconds and at most 20 seconds. The insertion frame is the first frame after the sentence's last word and may never fall inside a word. If no such sentence exists, the intro stays at the start and the EDL records why. The decision and its reason are stored in `edl.json` `intro`, exported as an intro clip in the editable timeline, and listed as a vetoable `intro:` review-pack decision.
 
-## v0.1 status
+## Status
 
 **Full** for the three engines: word-boundary cutting from the transcript, silence detection, and auto-editor. Speaker-driven multicam switching (cut to whoever is talking, for podcasts and interviews) is on the roadmap.
 
@@ -31,7 +31,7 @@ Alternatives:
 |---|---|---|
 | auto-editor | Unlicense | Used as an engine. |
 | OpenTimelineIO | Apache-2.0 | Used for the timeline export when installed (otherwise a CMX3600 EDL is written). |
-| Silero VAD | MIT | Possible future detector. Not used in v0.1. |
+| Silero VAD | MIT | Possible future detector. Not used today. |
 | pyannote.audio | MIT code; weights CC-BY-4.0, gated | Roadmap: speaker turns for multicam switching. |
 
 ## Profile keys it reads
@@ -86,7 +86,7 @@ Every number is a profile key; `short-vertical` keeps its tighter values.
 - Input: `work/ingest.json`, `work/words.json`, `work/sentences.json`, `work/flags.json`, `work/plan.json`, `work/analysis.json` (scene starts), `work/voice.wav` (the envelope), optional `work/salience.json`, the intro clip when hook-first is requested, and `edits.json` in the take folder.
 - `work/edl.json` (`rushes.edl/2`, schema in `src/rushes/data/schema/artifacts/edl.json`): `pieces` (`rush`, source start and end, output start and end, output-rate frame indices `f0`/`f1`, sentence ids), `out_fps`, `runtime`, `cut_sentences`, `kept_sentences`, `chapters` (with output-time `t`), `warnings`, `reject`. An after-hook intro adds `intro` and leaves its exact frame span between two pieces; `runtime` and every later output time include that span. The EDL also records `edges`, `lead_s`, `tail_s`, `lead_pad_s`, `tail_pad_s`, `fade_in_s`, `fade_out_s`, and the master-time offsets `master_offset_s` (the held first picture or an intro clip joined in front; an after-hook sting is already inside `runtime` and every cue time) and `master_tail_s` (tail pad and outro).
 - `work/trims.json` (`rushes.trims/1`): every word-level trim candidate (see above). `edl.json` gains `trimmed_words` (word indices) when a trim is cut.
-- `out/timeline.otio` when OpenTimelineIO is installed, otherwise `out/timeline.edl`.
+- `out/timeline.otio` when OpenTimelineIO is installed, otherwise `out/timeline.edl`. Written only for a validated EDL, and never for a restricted project (a sentence the scan dropped, or a redaction box): the timeline points at the original media, which still holds what was dropped or blurred. The cut then warns and the scan removes an earlier export; export the rendered master instead.
 
 Which sentences are cut: those flagged by `retakes` (retake, filler, editor, fragment, false start, tangent, aside), plus `cut` ids from `edits.json`, plus sentences `scan` asked to drop, minus `keep` ids from `edits.json`.
 
@@ -198,6 +198,30 @@ and no `--set`, set it), the cut logs one line naming the profile and the keys t
 On the README demo take (NASA GSFC interview, 52.3 s; hand-labelled fixture in
 `tests/fixtures/disfluency/`): 13 candidates, every labelled filler and false start, all 13 cut, precision 1.0,
 recall 1.0; 52.3 s -> 43.7 s.
+
+## Earned-value selection (opt-in)
+
+With `cut.selector = "earned-value"`, the words engine first builds today's cut: the baseline, after every edge
+pass and privacy drop. It then asks the selector (`rushes.direct.select`) which of the baseline's sentences do not
+pay for their screen time. The selector solves this exactly, per chapter, with one unit per sentence.
+
+- **Value:** salience from `plan` (emotion for turns, emphasis and punchlines; information for numbers and key
+  points), plus story for every kept sentence, and almost nothing for a fragment. Screen time costs
+  `cut.selector_density` per second.
+- **Fixed sentences:** the first and last sentences and user keeps are never dropped.
+- **Linked sentences:** a sentence that starts with "this", "it" or "they" needs the one before it. A sentence
+  that starts with "but", "only" or "unless" stays with the claim before it.
+- **Repeats:** near-repeats in a chapter cost the weaker telling.
+
+The drops go in before user keeps, the edge passes run again, and the result is intersected with the baseline, so
+the selector can only ever remove sentences. Privacy drops still apply after every keep. If the result fails
+validation, the cut falls back to the baseline and says so in the warnings. `work/selection.json` lists the drops
+and the digests of what they were computed from. The screen-tutorial profile ignores the flag.
+
+`rushes select compare <take>` renders both cuts as cut-only proxies, A and B in random order, in
+`work/compare/` (`key.json` says which is which), so you can pick without knowing which one the selector made. Each
+cut goes through the scan stage exactly as the master does (`rushes.safe_output`): its scan drops apply, a
+`fail` policy hit stops the compare with the scan's fix, and its redaction boxes are blurred in its proxy.
 
 ## GPU and hardware
 

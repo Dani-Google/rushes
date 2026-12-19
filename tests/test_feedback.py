@@ -361,7 +361,7 @@ def test_propose_only_validated_proposals():
         def __init__(self, replies):
             self.replies = list(replies)
 
-        def complete(self, system, user):
+        def complete(self, system, user, schema=None):
             return self.replies.pop(0)
 
     good = json.dumps({"decisions": [{"id": c["id"], "action": "change", "text": "Shorter", "why": "note"}]})
@@ -383,7 +383,7 @@ class _Replies:
     def __init__(self, *replies):
         self.replies, self.prompts = list(replies), []
 
-    def complete(self, system, user):
+    def complete(self, system, user, schema=None):
         self.prompts.append((system, user))
         return self.replies.pop(0)
 
@@ -461,6 +461,10 @@ def feedback_for(draw, p):
                     d["hold"] = draw(st.sampled_from([2.0, 4.5]))
                 if draw(st.booleans()):
                     d["place"] = draw(st.sampled_from(["top-right", "bottom-left"]))
+            elif sec == "cuts":  # a dragged edge
+                d["edges"] = draw(st.sampled_from([{"src0": max(0.0, e["src0"] - 1.0)}, {"src1": e["src1"] - 0.2}]))
+            elif sec == "broll":  # a span's length and start
+                d["hold"] = draw(st.sampled_from([3.0, 6.5]))
             elif sec == "moves":  # a move's framing (sample packs place moves and screen-reframe covers)
                 d["params"] = draw(st.sampled_from([{"scale": 1.2}, {"centre": [0.4, 0.5]}]))
             else:
@@ -743,7 +747,7 @@ def test_propose_uses_the_base_profile_llm_not_the_take_layer(tmp_path, monkeypa
     take, run, p = _synthetic_run(tmp_path)
     (take / "feedback.json").write_text(json.dumps(_doc(text="tighter")))
     seen = []
-    monkeypatch.setattr(llm.Provider, "complete", lambda self, s, u: seen.append(self.cfg) or '{"decisions": []}')
+    monkeypatch.setattr(llm.Provider, "complete", lambda self, s, u, schema=None: seen.append(self.cfg) or '{"decisions": []}')
     base = Profile(
         name="t", path=tmp_path / "t.toml", values={"llm.provider": "openai-compatible", "llm.base_url": "http://base"}
     )

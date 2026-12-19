@@ -195,9 +195,12 @@ def test_stage_on_torch_writes_the_numpy_frames_and_records(ctx_factory, tmp_pat
     main = _face_clip(tmp_path / "take.mkv", 30, blank_from=24)  # the last frames show nobody: the no-face path
     spans = [(0.1, 0.5), (0.6, 1.0)]
     out = {}
+    lanes = []
     for device in ("cpu", "torch"):
         monkeypatch.setenv("RUSHES_CACHE", str(tmp_path / f"cache-{device}"))
         ctx, _ = _ctx(ctx_factory, main, 1.0, spans, **{"skin.device": device, "skin.work_height": work_height})
+        set_lane = ctx.events.set_lane
+        monkeypatch.setattr(ctx.events, "set_lane", lambda lane, d=device, f=set_lane: (lanes.append((d, lane)), f(lane)))
         assert run_stage(ctx, load_stages()["skin"])
         doc = read_artifact(ctx.w("skin.json"), "skin")
         files = {f.name: _yuv(f, 0, count_frames(f)) for f in sorted(ctx.w("skin").glob("*.mkv"))}
@@ -205,6 +208,7 @@ def test_stage_on_torch_writes_the_numpy_frames_and_records(ctx_factory, tmp_pat
         shutil.rmtree(ctx.outdir)
     (doc_c, files_c), (doc_t, files_t) = out["cpu"], out["torch"]
     assert doc_c["device"] == "cpu" and doc_t["device"] == "torch:cpu"
+    assert lanes == [("torch", "cpu + gpu:torch:cpu")]  # the run view shows what ran the frames; the NumPy path stays cpu
     assert files_c.keys() == files_t.keys() and files_c
     for name in files_c:
         d = np.abs(files_c[name].astype(np.int16) - files_t[name].astype(np.int16))
@@ -471,3 +475,63 @@ def test_pieces_retouched_at_once_match_the_numpy_frames(ctx_factory, tmp_path, 
         assert got["face_frames"] == rec["face_frames"] and got["outside_changed"] == rec["outside_changed"] == 0
         for k in ("change_mean", "texture", "texture_kept", "mask_softness", "patch_gradient", "shimmer"):
             assert got[k] == pytest.approx(rec[k], rel=0.02, abs=2e-6), (key, k)
+
+
+@pytest.mark.parametrize("r", [2.5, 7.9, 23.4, 33.2, 41.2])
+def test_rocm_grows_by_disc_rows_past_a_small_radius(monkeypatch, r):
+    """On ROCm a wide direct convolution asks MIOpen for an im2col workspace of many GB (6.8 GB for a 4K face): past
+    `ROCM_DIRECT_GROW_R` the grow takes the disc-row path, which needs none, with the same pixels as the reference."""
+    m = np.zeros((150, 130), np.float32)
+    m[60:80, 40:45] = 1
+    m[140, 120] = 1
+    rocm = torch.device("cuda")
+    monkeypatch.setattr(torch.version, "hip", "7.2", raising=False)
+    assert gt._direct_grow(rocm, 3) and not gt._direct_grow(rocm, 5)
+    assert gt._direct_grow(torch.device("cpu"), 30) and not gt._direct_grow(torch.device("cpu"), 33)
+    assert gt._rocm(rocm) and not gt._rocm(torch.device("cpu"))
+    monkeypatch.setattr(gt, "_direct_grow", lambda device, R: R <= gt.ROCM_DIRECT_GROW_R)  # as on ROCm, on the CPU
+    monkeypatch.setattr(gt, "_rocm", lambda device: True)
+
+    def no_conv(*a, **k):  # noqa: ANN002, ANN003, ANN202
+        raise AssertionError("a wide grow ran as a direct convolution or through the FFT")
+
+    if int(np.floor(r)) > gt.ROCM_DIRECT_GROW_R:
+        monkeypatch.setattr(gt.F, "conv2d", no_conv)
+        monkeypatch.setattr(torch.fft, "rfft2", no_conv)
+    assert np.array_equal(gt.grow(torch.from_numpy(m), r).numpy(), ref._grow(m, r))
+
+
+@pytest.mark.parametrize("mode", ["reflect", "constant", "nearest"])
+def test_rocm_filters_by_band_products_match_the_convolution(monkeypatch, mode):
+    """On ROCm the separable filters run as band-matrix products, not through MIOpen (a new algorithm search for every face-box shape):
+    the same planes as the convolution path, which is never called."""
+    rng = np.random.default_rng(3)
+    x = torch.from_numpy(rng.random((2, 3, 37, 29), dtype=np.float32))
+    k, k5 = gt._gauss_kernel(2.0, x.device), gt._gauss_kernel(5.0, x.device)
+    want = (
+        gt._sep(x, k, k, mode),
+        gt._sep(x, k5, None, mode),
+        gt._sep(x, None, k5, mode),
+        gt.uniform(x[0], 5),
+        gt.laplace(x[0, 0]),
+    )
+    tiny = x[0, :, :3, :4]  # a plane shorter than the kernel: the padding wraps more than once
+    want_tiny = gt._sep(tiny, k5, k5, mode)
+    monkeypatch.setattr(torch.version, "hip", "7.2", raising=False)
+    monkeypatch.setattr(gt, "_rocm", lambda device: True)
+
+    def no_conv(*a, **kw):  # noqa: ANN002, ANN003, ANN202
+        raise AssertionError("a separable filter ran through the convolution library on ROCm")
+
+    monkeypatch.setattr(gt.F, "conv2d", no_conv)
+    got = (
+        gt._sep(x, k, k, mode),
+        gt._sep(x, k5, None, mode),
+        gt._sep(x, None, k5, mode),
+        gt.uniform(x[0], 5),
+        gt.laplace(x[0, 0]),
+    )
+    for g, w in zip(got, want, strict=True):
+        assert g.shape == w.shape
+        torch.testing.assert_close(g, w, rtol=0, atol=2e-6)
+    torch.testing.assert_close(gt._sep(tiny, k5, k5, mode), want_tiny, rtol=0, atol=2e-6)

@@ -45,7 +45,7 @@ from ..cache import hashes_memo, rush_hash
 from ..engines.matte import PREROLL_S, TAIL_CLONE, read_alpha
 from ..events import tick
 from ..frame_pool import frame_workers, ordered_frame_pipeline
-from ..hardware import mezzanine_encoder, mezzanine_pix_fmt
+from ..hardware import cap_shared_gpu_memory, mezzanine_encoder, mezzanine_pix_fmt, shared_memory_gpu
 from ..media import cfr_filter, fps_rational, output_colour, probe, video_stream
 from ..picture import skin as picture_skin
 from ..picture.skin import (
@@ -231,6 +231,47 @@ class _Shared:
 
 PIECE_THREADS = 5  # threads per piece when several pieces are retouched at once
 PIECES_AT_ONCE = 4
+# Host memory one piece in flight takes at 3840x2160, in GB, scaled by pixel count for other sizes. Measured on a 4K
+# interview (ROCm, AMD 890M): a piece's own process held about 2.5 GB (PyTorch, the models, its frames in flight) and
+# its decode/encode pipes about 1.3 GB more; the NumPy path holds its frames and the same pipes in the stage's process.
+# Host memory one 4K piece in flight takes, measured on a 60 GB AMD 890M box: four NumPy pieces
+# peaked at 16.9 GB for the stage's process (about 3 GB each over its own ~4.5 GB); a second piece in a process of its
+# own added 4.5 GB (13.5 GB against 9 GB for one in-process piece).
+PIECE_GB_4K = {"numpy": 3.0, "torch": 2.2, "process": 4.5}
+# Extra for a GPU that shares host RAM (an integrated GPU: its allocations do not show in the process's RSS and may not
+# be charged to its cgroup, so the headroom check would not see them): the piece's frames and filter buffers there.
+SHARED_GPU_GB_4K = 1.2  # measured: 0.7-1.05 GB of GTT for one 4K piece on an AMD 890M under ROCm, 1.74 GB for two
+# The hard ceiling a piece's PyTorch allocator may take on a shared-memory GPU (4K; scaled by the pixels): past it the
+# piece fails with an out-of-memory error instead of taking RAM the host and the other services need. Kept well above
+# the allowance: a transient buffer may be larger than what a piece holds on average.
+SHARED_GPU_CAP_GB_4K = 5.0
+MEMORY_SHARE = 0.75  # of the headroom the pieces may take together; the rest is for the stages running beside this one
+
+
+def piece_memory_gb(size: tuple[int, int], *, device=None, processes: bool = False) -> float:  # noqa: ANN001
+    """Host memory one piece in flight takes (`PIECE_GB_4K`), plus its device buffers on a shared-memory GPU."""
+    scale = max(0.1, size[0] * size[1] / (3840 * 2160))
+    kind = "process" if processes else "torch" if device is not None else "numpy"
+    gb = PIECE_GB_4K[kind] * scale
+    if shared_memory_gpu(device):
+        gb += SHARED_GPU_GB_4K * scale
+    return gb
+
+
+def shared_gpu_cap_gb(size: tuple[int, int]) -> float:
+    """The hard per-piece ceiling on a shared-memory GPU (`SHARED_GPU_CAP_GB_4K`, scaled by the pixels), at least 1 GB."""
+    return max(1.0, SHARED_GPU_CAP_GB_4K * size[0] * size[1] / (3840 * 2160))
+
+
+def memory_concurrency(conc: int, per_piece_gb: float, headroom_gb: float | None = None) -> int:
+    """``conc`` lowered so the pieces in flight fit `MEMORY_SHARE` of the memory this process may still take
+    (`rushes.hardware.mem_headroom_bytes`: free RAM, or its cgroup's headroom when lower). At least one."""
+    if headroom_gb is None:
+        from ..hardware import mem_headroom_bytes  # noqa: PLC0415
+
+        headroom_gb = mem_headroom_bytes() / 1024**3
+    fits = int(MEMORY_SHARE * headroom_gb // max(0.1, per_piece_gb))
+    return max(1, min(conc, fits))
 
 
 def skin_device(setting: str = "auto", accel: str = "auto"):  # noqa: ANN201 - (torch.device | None, name)
@@ -251,6 +292,25 @@ def skin_device(setting: str = "auto", accel: str = "auto"):  # noqa: ANN201 - (
         return None, "cpu"
     log(f"skin: per-frame filters on torch:{device.type}")
     return device, f"torch:{device.type}"
+
+
+def _reserve_gpu(ctx: Ctx, device, name: str):  # noqa: ANN001, ANN202 - (torch.device | None, name)
+    """Hold the run's GPU lease (`rushes.lease`) before the frames go to ``device``: skin runs PyTorch itself, not
+    through an engine. A GPU another run holds is waited for, then (or at once) skin takes the NumPy path with a
+    ``device_busy`` warning, per ``hardware.remote_busy``; ``fail`` stops the stage."""
+    from .. import lease  # noqa: PLC0415
+    from ..engines.ports import EngineError  # noqa: PLC0415
+
+    try:
+        lease.for_stage(ctx, device.type)
+    except EngineError as e:
+        if not e.fallback or e.notice is None:
+            raise StageFailed(e.message, kind="engine_unavailable", fix=e.fix or "") from None
+        note = lease.fallback_notice(ctx, e.notice, "skin", None, name, "cpu")
+        notices = ctx.state.setdefault("stages", {}).setdefault(ctx.stage or "skin", {}).setdefault("notices", [])
+        notices.append(note)
+        return None, "cpu"
+    return device, name
 
 
 def _torch_file() -> str:
@@ -1126,6 +1186,9 @@ def _piece_main(conn, args: dict, quiet: bool) -> None:  # noqa: ANN001
         seg = _Segmenter(seg_path) if seg_path else None
         args["models"] = (args.pop("new_landmarker"), seg)
         args["device"] = torch.device(args["device"])
+        cap_gb = args.pop("gpu_cap_gb", None)
+        if cap_gb:  # this process's share of a GPU that shares host RAM (`cap_shared_gpu_memory`)
+            cap_shared_gpu_memory(args["device"], cap_gb)
         with events.relay(lambda m: conn.send(("tick", m["frames"]))):
             out = _retouch_piece_torch(**args)
         conn.send(("ok", out))
@@ -1148,6 +1211,7 @@ def _retouch_piece_proc(models, device, **args) -> dict:  # noqa: ANN001, ANN003
     recv, send = mp.Pipe(duplex=False)
     seg = models[1]
     args |= {"new_landmarker": models[0], "seg": seg.inner.path if seg is not None else None, "device": str(device)}
+    args["gpu_cap_gb"] = shared_gpu_cap_gb(args["fmt"]["size"])
     proc = mp.Process(target=_piece_main, args=(send, args, util.QUIET), name="rushes-skin-piece", daemon=True)
     proc.start()
     send.close()
@@ -1567,6 +1631,10 @@ def skin(ctx: Ctx) -> None:
     if work_shape(fmt["size"], work_height) is not None:  # only when it changes the pixels (cache keys stay otherwise)
         params["work_height"] = work_height
     device, device_name = skin_device(str(ctx.p("skin.device", "auto") or "auto"), str(ctx.p("hardware.accel", "auto")))
+    if device is not None and device.type != "cpu":
+        device, device_name = _reserve_gpu(ctx, device, device_name)
+    if device_name != "cpu":  # progress and done events say what runs the frames, not the stage's default cpu lane
+        ctx.events.set_lane(f"cpu + gpu:{device_name}")
     writer = writes_mezzanine(ctx, "skin")
     shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1642,6 +1710,17 @@ def skin(ctx: Ctx) -> None:
     conc = piece_concurrency(budget, len(todo))
     hwdec = _hw_decode(ctx, rush_path, fmt, out_fps) if todo and device is not None and device.type == "cuda" else []
     procs = models is not None and piece_processes(device, conc, models)
+    if conc > 1:  # as many pieces as the memory left holds, not only as the cores allow (a 4K piece is several GB)
+        per_piece = piece_memory_gb(fmt["size"], device=device, processes=procs)
+        fits = memory_concurrency(conc, per_piece)
+        if fits < conc:
+            log(f"skin: {fits} piece(s) at a time instead of {conc}: about {per_piece:.1f} GB each, memory left for them")
+            conc = fits
+            procs = models is not None and piece_processes(device, conc, models)
+    if todo and device is not None and not procs:  # one process holds every piece in flight: cap it for all of them
+        frac = cap_shared_gpu_memory(device, conc * shared_gpu_cap_gb(fmt["size"]))
+        if frac is not None:
+            log(f"skin: GPU shares host RAM: PyTorch capped at {frac:.0%} of it ({conc} piece(s) in flight)")
     starts = {j["k"]: sum(q.frames for q, _, _ in placed[: j["k"]]) for j in todo}
 
     def retouch(job: dict) -> dict:

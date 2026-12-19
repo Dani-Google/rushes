@@ -20,6 +20,8 @@ codec = "h264"
 quality = 20
 max_memory_gb = 0
 remote = "auto"
+missing = "fallback"
+reserve = "run"
 remote_families = []
 remote_busy = "wait"
 remote_wait_max = 1800
@@ -56,8 +58,11 @@ workers = 0
 [transcribe]
 engine = "auto"
 model = "small"
+english_only = true  # English takes load small.en (tiny/base/small/medium)
 whisper_cpp_model = ""
 language = "en"
+vocabulary = []  # names and terms sent to the recogniser (with lint.proper spellings)
+batched = "auto"  # faster-whisper batched decoding over padded speech clips: auto = CUDA only
 sentence_gap = 1.6
 verbatim = "auto"
 align = "auto"
@@ -94,6 +99,8 @@ strip_style = "pill"
 
 [cut]
 engine = "words"
+selector = "off"             # earned-value: drop sentences that do not pay for their screen time (opt-in)
+selector_density = 0.015
 max_pause = 0.9              # a natural rhythm, not maximum tightness: shorter pauses stay as spoken
 pre_roll = 0.35
 post_roll = 0.45
@@ -320,7 +327,7 @@ sources = []
 
 [graphics]
 enabled = false
-engine = "graphics/hyperframes"
+engine = "auto"  # Cinetic where it is installed, else HyperFrames
 style = "clean"
 lower_third = { template = "lower-third/clean", at = "first_sentence", title = "", subtitle = "" }
 link_cards = true
@@ -512,6 +519,10 @@ timeout_s = 300.0
 max_per_run = 0
 providers = {}
 
+[style]
+
+[style.targets]  # metric = { value, tolerance, weight }; scored by rushes style-match, read by no stage
+
 [llm]
 provider = "auto"  # local OpenAI-compatible server on loopback if one answers, else deterministic; "none" to opt out
 base_url = "http://127.0.0.1:8080/v1"
@@ -524,3 +535,4 @@ detect_timeout = 0.5
 api_key_env = ""
 timeout = 300
 max_tokens = 1500
+structured_output = "auto"  # constrain structured replies to their JSON Schema (json_schema / grammar / tool / none)

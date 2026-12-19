@@ -75,9 +75,44 @@ def _pad(x: torch.Tensor, py: int, px: int, mode: str) -> torch.Tensor:
     return x
 
 
+def _band(n: int, k: torch.Tensor, mode: str) -> torch.Tensor:
+    """The (n, n) matrix ``M`` with ``M @ v`` the correlation of a length-``n`` vector ``v`` with the 1-D kernel ``k``
+    (odd length, centred) under padding ``mode``: each output row holds the kernel's weights at the input samples
+    its taps read, so the padding is folded in (reflect and nearest repeat edge samples; constant drops the taps
+    that fall outside). Built on the device, no host wait."""
+    r, taps = k.numel() // 2, k.numel()
+    dev = k.device
+    if mode == "constant":
+        src = torch.arange(-r, n + r, device=dev)
+        weight = (src >= 0) & (src < n)
+        src = src.clamp(0, n - 1)
+    elif mode == "nearest":
+        src, weight = torch.arange(-r, n + r, device=dev).clamp(0, n - 1), None
+    else:
+        src, weight = _reflect_index(n, r, dev), None
+    at = torch.arange(n, device=dev)[:, None] + torch.arange(taps, device=dev)[None, :]  # (out, tap) -> padded index
+    w = k[None, :].expand(n, taps)
+    if weight is not None:
+        w = w * weight[at]
+    m = torch.zeros((n, n), dtype=k.dtype, device=dev)
+    m.index_put_((torch.arange(n, device=dev)[:, None].expand(n, taps), src[at]), w, accumulate=True)
+    return m
+
+
 def _sep(x: torch.Tensor, ky: torch.Tensor | None, kx: torch.Tensor | None, mode: str) -> torch.Tensor:
-    """Separable correlation of every (H, W) plane of ``x`` (..., H, W) with 1-D kernels (odd length, centred)."""
+    """Separable correlation of every (H, W) plane of ``x`` (..., H, W) with 1-D kernels (odd length, centred).
+
+    On ROCm each kernel runs as one matrix product with its band matrix (`_band`). MIOpen looks up a new algorithm
+    for every input shape, and face boxes change shape every frame, so a 1-D convolution there took 0.7-1.1 s per
+    call on an AMD 890M. The products take about 11 ms, whatever the kernel's width."""
     shape = x.shape
+    if _rocm(x.device):
+        y = x.reshape(-1, shape[-2], shape[-1])
+        if ky is not None:
+            y = _band(shape[-2], ky.to(x.dtype), mode) @ y
+        if kx is not None:
+            y = y @ _band(shape[-1], kx.to(x.dtype), mode).T
+        return y.reshape(shape)
     y = x.reshape(-1, 1, shape[-2], shape[-1])
     if ky is not None:
         r = ky.numel() // 2
@@ -160,6 +195,21 @@ FFT_BLOCK = 128
 # devices whose torch builds have FFT kernels for every supported torch (>= 2.2): MPS gained them only in 2.3 and
 # other backends vary, so wide grows elsewhere run as disc rows (`_grow_rows`), which needs no FFT
 FFT_DEVICES = ("cpu", "cuda")
+# On ROCm, MIOpen runs a wide direct convolution through im2col: a 65 px disc over a 4K face box asked for a 6.8 GB
+# workspace in one allocation (on an integrated GPU that is host RAM). Past this radius ROCm grows by disc rows (also
+# instead of the FFT for the widest), which needs no workspace and gives the same 0/1 plane.
+ROCM_DIRECT_GROW_R = 4
+
+
+def _rocm(device: torch.device) -> bool:
+    return device.type == "cuda" and bool(getattr(torch.version, "hip", None))
+
+
+def _direct_grow(device: torch.device, R: int) -> bool:
+    """Whether a grow of radius ``R`` runs as one direct convolution on ``device``."""
+    if R > DIRECT_GROW_R:
+        return False
+    return not (_rocm(device) and R > ROCM_DIRECT_GROW_R)
 
 
 @functools.lru_cache(maxsize=64)
@@ -194,10 +244,10 @@ def grow(m: torch.Tensor, r: float) -> torch.Tensor:
     k = _disc(r, m.device)
     R = k.shape[0] // 2
     h, w = on.shape
-    if R > DIRECT_GROW_R and m.device.type not in FFT_DEVICES:
-        hit = _grow_rows(on, r)
-    elif R <= DIRECT_GROW_R:
+    if _direct_grow(m.device, R):
         hit = F.conv2d(F.pad(on, (R, R, R, R))[None, None], k[None, None])[0, 0]
+    elif R <= DIRECT_GROW_R or m.device.type not in FFT_DEVICES or _rocm(m.device):  # ROCm: every grow past 4 px
+        hit = _grow_rows(on, r)
     else:  # wide grows (4K faces): the same correlation through the FFT; counts are whole numbers, so > 0.5 is exact
         # (sizes rounded up to whole blocks, so the FFT plans are reused from frame to frame instead of rebuilt)
         H, W = -(-(h + 2 * R) // FFT_BLOCK) * FFT_BLOCK, -(-(w + 2 * R) // FFT_BLOCK) * FFT_BLOCK
